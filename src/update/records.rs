@@ -5,13 +5,15 @@
 //! `cargo install-update` would then reinstall over a newer binary.
 
 use std::{
+    collections::BTreeMap,
     fs::{read_to_string, write},
     path::Path,
     process::Command,
 };
 
 use anyhow::{Context, Result};
-use serde_json::{Value, from_str, json, to_string};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_str, to_string};
 use toml::{Table, Value as Toml};
 
 use super::release::PACKAGE;
@@ -71,48 +73,65 @@ fn patch_crates_toml(path: &Path, key: &str) -> Result<()> {
     write(path, text).with_context(|| format!("could not write {}", path.display()))
 }
 
+/// The whole `.crates2.json` file: the install map and the schema version.
+#[derive(Serialize, Deserialize)]
+struct Crates2 {
+    installs: BTreeMap<String, InstallEntry>,
+    v:        u32,
+}
+
+/// One install record. Cargo always writes every field, so the defaults only
+/// matter for a hand-edited file. `rest` carries any field a newer cargo adds,
+/// so a rewrite cannot drop it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct InstallEntry {
+    version_req:         Option<String>,
+    bins:                Vec<String>,
+    features:            Vec<String>,
+    all_features:        bool,
+    no_default_features: bool,
+    profile:             String,
+    target:              String,
+    rustc:               String,
+    #[serde(flatten)]
+    rest:                BTreeMap<String, Value>,
+}
+
 fn patch_crates2_json(path: &Path, key: &str, target: &str, rustc: Option<&str>) -> Result<()> {
-    let mut doc: Value = if path.exists() {
+    let mut doc: Crates2 = if path.exists() {
         let text = read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
         from_str(&text).with_context(|| format!("could not parse {}", path.display()))?
     } else {
-        json!({ "installs": {}, "v": 1 })
+        Crates2 {
+            installs: BTreeMap::new(),
+            v:        1,
+        }
     };
-
-    let root = doc
-        .as_object_mut()
-        .with_context(|| format!("{} is not a json object", path.display()))?;
-    root.insert("v".to_string(), json!(1));
-    let installs = root
-        .entry("installs")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .with_context(|| format!("installs in {} is not an object", path.display()))?;
+    doc.v = 1;
 
     let mut previous_rustc = String::new();
-    for stale in stale_keys(installs.keys().map(String::as_str)) {
-        if let Some(rustc) = installs
-            .remove(&stale)
-            .as_ref()
-            .and_then(|entry| entry.get("rustc"))
-            .and_then(Value::as_str)
+    for stale in stale_keys(doc.installs.keys().map(String::as_str)) {
+        if let Some(entry) = doc.installs.remove(&stale)
+            && !entry.rustc.is_empty()
         {
-            previous_rustc = rustc.to_string();
+            previous_rustc = entry.rustc;
         }
     }
 
-    installs.insert(
+    doc.installs.insert(
         key.to_string(),
-        json!({
-            "version_req": Value::Null,
-            "bins": ["smon"],
-            "features": [],
-            "all_features": false,
-            "no_default_features": false,
-            "profile": "release",
-            "target": target,
-            "rustc": rustc.unwrap_or(&previous_rustc),
-        }),
+        InstallEntry {
+            version_req:         None,
+            bins:                vec!["smon".to_string()],
+            features:            Vec::new(),
+            all_features:        false,
+            no_default_features: false,
+            profile:             "release".to_string(),
+            target:              target.to_string(),
+            rustc:               rustc.unwrap_or(&previous_rustc).to_string(),
+            rest:                BTreeMap::new(),
+        },
     );
 
     let text = to_string(&doc).context("could not serialize the cargo install list")?;
